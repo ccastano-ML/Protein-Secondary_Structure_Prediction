@@ -1,96 +1,65 @@
-# Protein Secondary Structure Prediction with LSTM
+# Protein Secondary Structure Prediction (Q3) with Deep Learning
 
-This project explores the use of Long Short-Term Memory (LSTM) networks to predict the secondary structure of proteins from their amino acid sequences.
+Sequence-to-sequence deep learning models built in TensorFlow/Keras to predict 3-state protein secondary structure (**Q3**: α-helix, β-sheet, coil) directly from primary amino acid sequences without Multiple Sequence Alignments (MSAs) or PSSM evolutionary profiles.
 
-## Dataset
+## Problem & Labels
 
-The project uses a combination of three datasets:
+Secondary structure labels are derived from experimental 3D structures (X-ray crystallography / NMR) via DSSP and collapsed from 8 states (`Q8`) into 3 standard classes (`Q3`):
 
-*   CB513: A common benchmark for protein secondary structure prediction.
-    * Source: [https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115](https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115)
-*   CASP12: A dataset from the Critical Assessment of protein Structure Prediction (CASP) experiment.
-    * Source: [https://predictioncenter.org/casp12/](https://predictioncenter.org/casp12/)
-*   TS115: Another dataset commonly used for protein secondary structure prediction.
-    * Source: [https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115](https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115)
+| Q3 Class | Symbol | DSSP 8-State Mapping |
+| :--- | :---: | :--- |
+| **Helix** | `H` | `H` (α-helix), `G` (3₁₀-helix), `I` (π-helix) |
+| **Sheet** | `E` | `E` (β-strand), `B` (β-bridge) |
+| **Coil** | `C` | `C` (coil), `T` (turn), `S` (bend) |
 
-These datasets contain protein sequences and their corresponding secondary structure annotations, derived from 3D structures determined by X-ray crystallography or NMR. The secondary structure is typically assigned using the DSSP tool, which classifies each amino acid into one of eight states:
+## Datasets
 
-*   H: α-helix
-*   B: β-bridge
-*   E: β-strand
-*   G: 3-helix
-*   I: π-helix
-*   T: Turn
-*   S: Bend
-*   C: Coil (loops and irregular elements)
+| File | Sequences | Length Range (Mean) | Residue Class Balance (`C` / `H` / `E`) | Source |
+| :--- | ---: | :--- | :--- | :--- |
+| `CB513.csv` | 511 | 20 – 874 (281.8) | 43.8% / 34.0% / 22.2% | [Kaggle (CB513 Benchmark)](https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115) |
+| `training_secondary_structure_train.csv` | 8,678 | 20 – 1,632 (256.0) | 42.6% / 36.0% / 21.4% | NetSurfP-2.0 / TAPE Q3 Train Split |
+| `validation_secondary_structure_valid.csv` | 2,170 | 20 – 1,228 (256.7) | 42.2% / 37.2% / 20.6% | NetSurfP-2.0 / TAPE Q3 Validation Split |
 
-For this project, the eight-state classification is simplified to a three-state classification:
+> **Preprocessing:** Sequences containing ambiguous residue tokens (`X`) are filtered during modeling, and inverse-frequency class weights are applied via per-position sample weighting to address class imbalance (particularly for β-sheets, which make up ~21–22% of residues).
 
-*   H: Helix (includes G, H, I)
-*   E: Sheet (includes B, E)
-*   C: Coil (includes T, S, C)
+## Architecture & Iterative Exploration
 
-## Model Evolution
+Starting from a sequence-composition Logistic Regression baseline, the notebook explores several deep sequence-to-sequence architectures in TensorFlow/Keras (`Adam` optimizer, `sparse_categorical_crossentropy`, `EarlyStopping` on validation loss):
 
-The final model (Model 6) was the result of an iterative development process, starting with a baseline model (Model 1) and gradually incorporating improvements:
+1. **Stacked LSTM (`CB513`):** Amino acid embedding (`dim=64`) → 2× LSTM (`64` units) → Dense (`3`).
+2. **Bidirectional LSTM (`CB513`):** Added bidirectional context (`128` units/direction), dropout (`0.2`), and inverse-frequency sample weighting.
+3. **Hybrid Conv1D + BiLSTM (`CB513`):** Added a `Conv1D` layer (`kernel_size=2`, `padding='same'`) before the BiLSTM to capture local motif patterns alongside longer-range sequential dependencies, plus `softmax` output and tuned learning rate (`0.0005`).
+4. **Attention & Transformer Experiments (`CB513`):** Tested sinusoidal positional encodings + `MultiHeadAttention` (`4` and `16` heads) stacked on BiLSTM, as well as a custom 2-layer **Transformer Encoder** (`MultiHeadAttention`, residual connections, `LayerNormalization`, and point-wise FFN). On the smaller `CB513` split alone, the hybrid `Conv1D + BiLSTM` outperformed the higher-capacity attention models due to limited sample size.
+5. **Expanded-Data Hybrid Conv1D + BiLSTM (Final Model):** Scaled the `Conv1D` (`64` filters) + `BiLSTM` (`128` units/direction) architecture (~208K trainable parameters) to the combined dataset (`CB513` + `training_secondary_structure_train.csv`, 9,175 sequences total; 80/10/10 train/val/test split) and evaluated on the separate `validation_secondary_structure_valid.csv` set.
 
-* Model 1: Baseline model with a simple sequential architecture (74% accuracy).
-* Model 2: Increased model capacity and added a convolutional layer for feature extraction (81% accuracy).
-* Model 3: Refined activation functions in the LSTM and Dense layers (81% accuracy).
-* Model 4: Incorporated hydrogen bond potential as a feature and added a bidirectional LSTM layer (82% accuracy).
-* Model 5: Increased the embedding dimensionality for richer representations (85% accuracy).
-* Model 6: Added more data from the CASP12 and TS115 datasets to improve generalization (94% accuracy).
+### Engineered Features Explored
+* **Amino acid identity:** Integer-indexed embeddings over the 20 standard amino acids.
+* **Hydrophobicity:** Normalized average hydrophobicity scale (`CIDH920105`) from the [AAindex Database](https://www.genome.jp/aaindex/).
+* **Local hydrogen-bond propensity heuristic:** Sequence-distance scoring over helix- and sheet-associated neighboring residues.
 
-This step-by-step refinement led to significant gains in accuracy and demonstrates the importance of exploring different techniques for improving model performance.
+## Evaluation Results (Final Conv1D + BiLSTM)
 
-## Model
+Because non-padded classes (`E` and `H`) are unaffected by zero-padding, their per-class classification metrics provide the cleanest measure of real-residue learning on the held-out test split (918 sequences, 238,445 real amino acid residues):
 
-The core model is a hybrid architecture combining:
+| Secondary Structure Class | Precision | Recall | F1-Score | True Residue Support |
+| :--- | :---: | :---: | :---: | ---: |
+| **Beta-Sheet (`E`)** | 0.62 | 0.63 | **0.62** | 51,336 |
+| **Alpha-Helix (`H`)** | 0.70 | 0.79 | **0.74** | 84,946 |
+| **Estimated Non-Padded Q3 (Held-Out Test)** | — | — | **~69.5%** | 238,445 |
+| **Estimated Non-Padded Q3 (External Validation, 1,566 seqs)** | — | — | **~69.9%** | 409,502 |
 
-*   Embedding layers: To represent amino acids and their physicochemical properties.
-*   Convolutional layers: To capture local patterns in the sequence.
-*   Bidirectional LSTM layers: To learn long-range dependencies and sequential information.
-*   Dense layers: To output the final predictions.
+> **Benchmark Context:** ~69–70% single-sequence Q3 accuracy is consistent with sequence-only neural baselines trained without evolutionary features (MSA/PSSM) or pretrained protein language model embeddings (e.g., ESM-2, ProtT5), which typically push CB513 Q3 into the 80–87% range.
 
-## Feature Engineering
+## Evaluation Audit & Known Limitations (In Progress)
 
-The model's performance was enhanced through feature engineering, including:
+A post-hoc audit of the initial exploratory notebook (`Protein_Secondary__Structure_Prediction_with_LSTM.ipynb`) identified three implementation bugs that are queued for cleanup in the next refactor:
 
-*   Hydrophobicity: The normalized average hydrophobicity scale (CIDH920105) from the AAindex database was used to represent the hydrophobicity of each amino acid.
-    * Source: 
-        * AAindex database: [https://www.genome.jp/aaindex/](https://www.genome.jp/aaindex/)
-*   Hydrogen bond potential: A custom function was developed to estimate the potential for hydrogen bond formation between amino acids based on their sequence positions and types.
+1. **Unmasked Zero-Padding Inflation:** `tf.keras.preprocessing.sequence.pad_sequences` pads variable-length proteins with `0`, which collided with `LabelEncoder`'s mapping of Coil (`C` → `0`) and Alanine (`A` → `0`). Because ~79–81% of padded tensor positions in the expanded splits are trailing zeros, Keras's raw unmasked `model.evaluate()` accuracy printed **94.2%** (test) and **93.6%** (validation) instead of the true ~69.5–70% real-residue Q3 score. *Planned fix:* Shift amino acid tokens to `1–20`, reserve `0` strictly for `<PAD>`, and apply a binary residue mask (`sample_weight = 0` on padded positions) during both training and evaluation.
+2. **Float Truncation in `pad_sequences`:** `pad_sequences` defaults to `dtype='int32'`, which truncated continuous float hydrophobicity and hydrogen-bond features before feeding them into an `Embedding` layer. *Planned fix:* Pad continuous features as `float32` and concatenate them directly after the amino acid embedding layer.
+3. **Confusion Matrix Label Order:** `LabelEncoder` encodes classes alphabetically (`0: C, 1: E, 2: H`), whereas the notebook's seaborn heatmap tick labels were ordered `['C', 'H', 'E']`. The classification report values reported above follow the true `LabelEncoder` indices (`1 = E`, `2 = H`).
 
-## Training
+## Future Improvements
 
-The model was trained using the Adam optimizer and categorical cross-entropy loss. Class weights were used to address class imbalance in the dataset. Early stopping was implemented to prevent overfitting.
-
-## Evaluation
-
-The final model was evaluated on a held-out test set and achieved an accuracy of 94%, demonstrating its effectiveness in predicting protein secondary structure.
-
-## Importance and Applications
-
-Protein secondary structure prediction is a fundamental task in bioinformatics with broad applications in:
-
-*   Protein folding and stability analysis
-*   Function prediction
-*   Drug discovery and design
-*   Understanding protein-protein interactions
-
-This project demonstrates the effectiveness of deep learning, particularly LSTM networks, in accurately predicting protein secondary structure. The insights gained from this project can contribute to advancements in protein science and related fields.
-
-## Key Achievements
-
-*   Achieved 94% accuracy on the combined dataset.
-*   Successfully incorporated hydrophobicity and hydrogen bond potential features.
-*   Improved the model's ability to predict helix structures.
-*   Demonstrated the effectiveness of LSTM networks for protein secondary structure prediction.
-*   Showcased the benefits of data augmentation and feature engineering.
-
-## Future work
-
-*   Explore the use of Transformers to potentially further improve accuracy.
-*   Experiment with different model architectures and hyperparameters.
-*   Evaluate the model on additional protein datasets.
-*   Develop a web application or tool to make the model accessible to other researchers.
+* Complete the masked-loss / `float32` feature refactor and report exact masked Q3, Q8, and SOV (Segment Overlap) metrics.
+* Evaluate pretrained protein language model embeddings (e.g., **ESM-2** in PyTorch) as frozen or fine-tuned representations over the same train/validation/test splits.
+* Enforce sequence-identity clustering (e.g., <30% homology via MMseqs2/CD-HIT) between training and test splits to guarantee strict structural generalization.
