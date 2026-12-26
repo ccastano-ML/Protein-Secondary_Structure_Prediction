@@ -83,7 +83,7 @@ An audit of the initial exploratory notebook (`Protein_Secondary__Structure_Pred
 
 ## Quick Start
 
-Run `protein_q3_conv1d_bilstm.ipynb` in Google Colab (T4 GPU recommended; ~8 minutes for 20 epochs) with the three CSV files in the working directory, or load the saved model directly for inference:
+Run `protein_q3_conv1d_bilstm.ipynb` in Google Colab (T4 GPU recommended; ~8 minutes for 20 epochs) with the three CSV files in the /data directory, or load the saved model directly for inference:
 
 ```python
 import tensorflow as tf
