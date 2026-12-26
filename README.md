@@ -1,6 +1,6 @@
 # Protein Secondary Structure Prediction (Q3) with Deep Learning
 
-Sequence-to-sequence deep learning models built in TensorFlow/Keras to predict 3-state protein secondary structure (**Q3**: α-helix, β-sheet, coil) directly from primary amino acid sequences without Multiple Sequence Alignments (MSAs) or PSSM evolutionary profiles.
+A reproducible sequence-to-sequence deep learning pipeline built in TensorFlow/Keras to predict 3-state protein secondary structure (**Q3**: α-helix, β-sheet, coil) directly from primary amino acid sequences and normalized hydrophobicity, without Multiple Sequence Alignments (MSAs), PSSM evolutionary profiles, or pretrained protein language models.
 
 ## Problem & Labels
 
@@ -14,52 +14,82 @@ Secondary structure labels are derived from experimental 3D structures (X-ray cr
 
 ## Datasets
 
-| File | Sequences | Length Range (Mean) | Residue Class Balance (`C` / `H` / `E`) | Source |
-| :--- | ---: | :--- | :--- | :--- |
-| `CB513.csv` | 511 | 20 – 874 (281.8) | 43.8% / 34.0% / 22.2% | [Kaggle (CB513 Benchmark)](https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115) |
-| `training_secondary_structure_train.csv` | 8,678 | 20 – 1,632 (256.0) | 42.6% / 36.0% / 21.4% | NetSurfP-2.0 / TAPE Q3 Train Split |
-| `validation_secondary_structure_valid.csv` | 2,170 | 20 – 1,228 (256.7) | 42.2% / 37.2% / 20.6% | NetSurfP-2.0 / TAPE Q3 Validation Split |
+| File | Raw Seqs | Filtered Seqs | Length Range (Mean) | Raw Class Balance (`C` / `H` / `E`) | Source |
+| :--- | ---: | ---: | :--- | :--- | :--- |
+| `training_secondary_structure_train.csv` | 8,678 | 6,164 | 20 – 1,632 (256.0) | 42.6% / 36.0% / 21.4% | NetSurfP-2.0 / TAPE Q3 Train Split |
+| `validation_secondary_structure_valid.csv` | 2,170 | 1,566 | 20 – 1,228 (256.7) | 42.2% / 37.2% / 20.6% | NetSurfP-2.0 / TAPE Q3 Validation Split |
+| `CB513.csv` | 511 | 495 | 20 – 874 (281.8) | 43.8% / 34.0% / 22.2% | [Kaggle (CB513 Benchmark)](https://www.kaggle.com/datasets/tamzidhasan/protein-secondary-structure-casp12-cb513-ts115) |
 
-> **Preprocessing:** Sequences containing ambiguous residue tokens (`X`) are filtered during modeling, and inverse-frequency class weights are applied via per-position sample weighting to address class imbalance (particularly for β-sheets, which make up ~21–22% of residues).
+### Data Hygiene & Leakage Prevention
+* **Strict Held-Out Test Split:** `CB513.csv` is held out exclusively for final evaluation. Any exact sequences overlapping with `CB513` are removed from Train and Validation (`Train ∩ CB513 = 0`, `Val ∩ CB513 = 0`).
+* **Standard Amino Acid Filtering:** All splits are filtered strictly to the 20 standard amino acids (`ACDEFGHIKLMNPQRSTVWY`), dropping sequences containing ambiguous residue tokens (`X`).
+* **Encoding & Masking:** Index `0` is reserved strictly for `<PAD>` while standard amino acids map to `1–20`. Target labels use an explicit map (`{"C": 0, "E": 1, "H": 2}`). Inverse-frequency class weights computed strictly from the training split (`C: 0.496`, `E: 1.000`, `H: 0.596`) are applied to real residues, while all padded slots receive `sample_weight = 0.0` during training, validation, and evaluation.
 
-## Architecture & Iterative Exploration
+## Model Architecture (`Protein_Q3_Conv1D_BiLSTM`)
 
-Starting from a sequence-composition Logistic Regression baseline, the notebook explores several deep sequence-to-sequence architectures in TensorFlow/Keras (`Adam` optimizer, `sparse_categorical_crossentropy`, `EarlyStopping` on validation loss):
+A compact dual-input hybrid **Conv1D + BiLSTM** (**209,699 trainable parameters**, ~819 KB):
 
-1. **Stacked LSTM (`CB513`):** Amino acid embedding (`dim=64`) → 2× LSTM (`64` units) → Dense (`3`).
-2. **Bidirectional LSTM (`CB513`):** Added bidirectional context (`128` units/direction), dropout (`0.2`), and inverse-frequency sample weighting.
-3. **Hybrid Conv1D + BiLSTM (`CB513`):** Added a `Conv1D` layer (`kernel_size=2`, `padding='same'`) before the BiLSTM to capture local motif patterns alongside longer-range sequential dependencies, plus `softmax` output and tuned learning rate (`0.0005`).
-4. **Attention & Transformer Experiments (`CB513`):** Tested sinusoidal positional encodings + `MultiHeadAttention` (`4` and `16` heads) stacked on BiLSTM, as well as a custom 2-layer **Transformer Encoder** (`MultiHeadAttention`, residual connections, `LayerNormalization`, and point-wise FFN). On the smaller `CB513` split alone, the hybrid `Conv1D + BiLSTM` outperformed the higher-capacity attention models due to limited sample size.
-5. **Expanded-Data Hybrid Conv1D + BiLSTM (Final Model):** Scaled the `Conv1D` (`64` filters) + `BiLSTM` (`128` units/direction) architecture (~208K trainable parameters) to the combined dataset (`CB513` + `training_secondary_structure_train.csv`, 9,175 sequences total; 80/10/10 train/val/test split) and evaluated on the separate `validation_secondary_structure_valid.csv` set.
+### Input Features
+* **Amino acid identity:** Integer-indexed learned embeddings over the 20 standard amino acids (`Embedding(input_dim=21, output_dim=32)` with `0` reserved for `<PAD>`).
+* **Hydrophobicity:** Normalized average hydrophobicity scale (`CIDH920105`) from the [AAindex Database](https://www.genome.jp/aaindex/), passed as a dedicated `float32` input tensor and concatenated directly with the amino acid embedding (`(None, 33)`).
 
-### Engineered Features Explored
-* **Amino acid identity:** Integer-indexed embeddings over the 20 standard amino acids.
-* **Hydrophobicity:** Normalized average hydrophobicity scale (`CIDH920105`) from the [AAindex Database](https://www.genome.jp/aaindex/).
-* **Local hydrogen-bond propensity heuristic:** Sequence-distance scoring over helix- and sheet-associated neighboring residues.
+### Network Layers & Training Setup
+1. **Local Motif Extraction:** `Conv1D(filters=64, kernel_size=5, activation="relu", padding="same")` — symmetric 5-residue window (~1 α-helix turn).
+2. **Bidirectional Context:** `Bidirectional(LSTM(units=128, return_sequences=True))` — captures upstream and downstream sequence context.
+3. **Regularization & Classification:** `Dropout(0.3)` → `Dense(3, activation="softmax")`.
+4. **Optimization:** `Adam(learning_rate=6e-4)`, `sparse_categorical_crossentropy`, `batch_size=32`, `EarlyStopping(monitor="val_loss", patience=3, restore_best_weights=True)` (best checkpoint restored at Epoch 18).
 
-## Evaluation Results (Final Conv1D + BiLSTM)
+## Verified Evaluation Results
 
-Because non-padded classes (`E` and `H`) are unaffected by zero-padding, their per-class classification metrics provide the cleanest measure of real-residue learning on the held-out test split (918 sequences, 238,445 real amino acid residues):
+All metrics are computed strictly on real, non-padded residues. On `CB513`, the official per-residue domain mask (`cb513_mask`) is applied so only valid benchmark positions are scored.
 
-| Secondary Structure Class | Precision | Recall | F1-Score | True Residue Support |
+| Split | Sequences | Scored Real Residues | True Q3 Accuracy | Macro F1 | Weighted F1 |
+| :--- | ---: | ---: | :---: | :---: | :---: |
+| **Validation (TAPE / NetSurfP)** | 1,566 | 409,502 | **70.05%** | 0.692 | 0.704 |
+| **Held-Out Test (`CB513` Official Mask)** | 495 | 81,378 | **68.41%** | 0.680 | 0.688 |
+
+### Per-Class Breakdown (`CB513` Held-Out Test Set)
+
+| Secondary Structure Class | Precision | Recall | F1-Score | Scored Residue Support |
 | :--- | :---: | :---: | :---: | ---: |
-| **Beta-Sheet (`E`)** | 0.62 | 0.63 | **0.62** | 51,336 |
-| **Alpha-Helix (`H`)** | 0.70 | 0.79 | **0.74** | 84,946 |
-| **Estimated Non-Padded Q3 (Held-Out Test)** | — | — | **~69.5%** | 238,445 |
-| **Estimated Non-Padded Q3 (External Validation, 1,566 seqs)** | — | — | **~69.9%** | 409,502 |
+| **Coil (`C`)** | 0.713 | 0.664 | **0.688** | 35,043 |
+| **Beta-Sheet (`E`)** | 0.544 | 0.725 | **0.621** | 18,347 |
+| **Alpha-Helix (`H`)** | 0.787 | 0.682 | **0.731** | 27,988 |
 
-> **Benchmark Context:** ~69–70% single-sequence Q3 accuracy is consistent with sequence-only neural baselines trained without evolutionary features (MSA/PSSM) or pretrained protein language model embeddings (e.g., ESM-2, ProtT5), which typically push CB513 Q3 into the 80–87% range.
+> **Benchmark Context:** ~68–70% single-sequence Q3 accuracy is consistent with sequence-only neural baselines trained without evolutionary features (MSA/PSSM) or pretrained protein language model embeddings (e.g., ESM-2, ProtT5), which typically push CB513 Q3 into the 80–87% range. Inverse-frequency weighting boosted minority-class β-sheet recall to 72.5% while trading off precision, reflecting the difficulty of capturing long-range β-strand pairings from single sequences alone.
 
-## Evaluation Audit & Known Limitations (In Progress)
+## Evaluation Audit & Refactor (Completed)
 
-A post-hoc audit of the initial exploratory notebook (`Protein_Secondary__Structure_Prediction_with_LSTM.ipynb`) identified three implementation bugs that are queued for cleanup in the next refactor:
+An audit of the initial exploratory notebook (`Protein_Secondary__Structure_Prediction_with_LSTM.ipynb`) identified four silent bugs that inflated raw accuracy to ~94%. All four were fixed in this refactored pipeline:
 
-1. **Unmasked Zero-Padding Inflation:** `tf.keras.preprocessing.sequence.pad_sequences` pads variable-length proteins with `0`, which collided with `LabelEncoder`'s mapping of Coil (`C` → `0`) and Alanine (`A` → `0`). Because ~79–81% of padded tensor positions in the expanded splits are trailing zeros, Keras's raw unmasked `model.evaluate()` accuracy printed **94.2%** (test) and **93.6%** (validation) instead of the true ~69.5–70% real-residue Q3 score. *Planned fix:* Shift amino acid tokens to `1–20`, reserve `0` strictly for `<PAD>`, and apply a binary residue mask (`sample_weight = 0` on padded positions) during both training and evaluation.
-2. **Float Truncation in `pad_sequences`:** `pad_sequences` defaults to `dtype='int32'`, which truncated continuous float hydrophobicity and hydrogen-bond features before feeding them into an `Embedding` layer. *Planned fix:* Pad continuous features as `float32` and concatenate them directly after the amino acid embedding layer.
-3. **Confusion Matrix Label Order:** `LabelEncoder` encodes classes alphabetically (`0: C, 1: E, 2: H`), whereas the notebook's seaborn heatmap tick labels were ordered `['C', 'H', 'E']`. The classification report values reported above follow the true `LabelEncoder` indices (`1 = E`, `2 = H`).
+1. **Unmasked Zero-Padding Inflation:** Previously, `LabelEncoder` mapped Coil (`C`) to `0` and `pad_sequences` padded ~80% of the tensor with `0`s without masking, causing unmasked `model.evaluate()` to report **94.2%** accuracy. Fixed by applying `sample_weight = 0.0` to all padded slots during training/validation and slicing strictly to real/masked residues at evaluation.
+2. **Input ID Collision & Float Truncation:** Previously, `0` simultaneously represented Alanine (`A`), unknown `X`, and `<PAD>`, while `pad_sequences`'s default `dtype="int32"` truncated decimal hydrophobicity values to integers before feeding them into an `Embedding` layer. Fixed by reserving `0` for `<PAD>`, shifting amino acids to `1–20`, and feeding hydrophobicity through a separate `float32` input branch.
+3. **Data Leakage & Unapplied Filter:** Removed `CB513` contamination from training/validation splits, fixed a variable-shadowing bug where the standard-amino-acid filter was never passed downstream, and applied the official `cb513_mask` at test time.
+4. **Feature & Evaluation Cleanup:** Dropped an unverified heuristic hydrogen-bond feature, replaced alphabetical `LabelEncoder` with an explicit class map so confusion matrix `H`/`E` axes cannot swap, and consolidated the pipeline into a clean 6-cell reproducible notebook.
+
+## Repository Structure
+
+```text
+.
+├── protein_q3_conv1d_bilstm.ipynb        # Clean 6-cell training & evaluation notebook (with outputs)
+├── models/
+│   └── protein_q3_conv1d_bilstm.keras    # Saved best-checkpoint model (Epoch 18)
+└── README.md
+```
+
+## Quick Start
+
+Run `protein_q3_conv1d_bilstm.ipynb` in Google Colab (T4 GPU recommended; ~8 minutes for 20 epochs) with the three CSV files in the working directory, or load the saved model directly for inference:
+
+```python
+import tensorflow as tf
+
+model = tf.keras.models.load_model("models/protein_q3_conv1d_bilstm.keras")
+```
 
 ## Future Improvements
 
-* Complete the masked-loss / `float32` feature refactor and report exact masked Q3, Q8, and SOV (Segment Overlap) metrics.
-* Evaluate pretrained protein language model embeddings (e.g., **ESM-2** in PyTorch) as frozen or fine-tuned representations over the same train/validation/test splits.
-* Enforce sequence-identity clustering (e.g., <30% homology via MMseqs2/CD-HIT) between training and test splits to guarantee strict structural generalization.
+* Benchmark additional published AAindex physicochemical scales (e.g., Chou-Fasman α-helix and β-sheet propensities) alongside hydrophobicity.
+* Extend evaluation to **Q8** (8-state DSSP) and **SOV** (Segment Overlap) metrics.
+* Evaluate pretrained protein language model embeddings (e.g., **ESM-2** in PyTorch) as frozen or fine-tuned representations over the same splits.
+* Enforce sequence-identity clustering (<30% homology via MMseqs2/CD-HIT) between training and test splits to guarantee strict structural generalization.
