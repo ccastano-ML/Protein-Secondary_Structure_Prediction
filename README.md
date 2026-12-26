@@ -71,9 +71,13 @@ An audit of the initial exploratory notebook (`Protein_Secondary__Structure_Pred
 
 ```text
 .
-├── protein_q3_conv1d_bilstm.ipynb        # Clean 6-cell training & evaluation notebook (with outputs)
+├── data/
+│   ├── CB513.csv
+│   ├── training_secondary_structure_train.csv
+│   └── validation_secondary_structure_valid.csv
 ├── models/
-│   └── protein_q3_conv1d_bilstm.keras    # Saved best-checkpoint model (Epoch 18)
+│   └── protein_q3_conv1d_bilstm.keras
+├── protein_q3_conv1d_bilstm.ipynb
 └── README.md
 ```
 
